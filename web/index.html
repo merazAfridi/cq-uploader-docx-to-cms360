@@ -986,8 +986,6 @@ const cms = { available: false, hasToken: false, tokenOkAt: 0, tokenError: "", m
 const CMS_API = (window.CMS_API_BASE_OVERRIDE || "https://api.10minuteschool.com").replace(/\/$/, "");
 const CMS_CONTENT = CMS_API + "/content-service/api/v1";
 const CMS_UPLOAD = CMS_API + "/s3-manager/api/v1/files/services/upload";
-// Public client key that CMS360's own website sends with every file upload.
-const TENMS_USER_KEY = "base64:dGVubXM6MTAxMA==";
 const TOKEN_KEY = "cms360-token";
 
 // The token lives in this browser tab only (sessionStorage) and is sent only to CMS360.
@@ -998,33 +996,63 @@ function tokenExpiry(t) {
   catch { return null; }
 }
 
-class CmsError extends Error { constructor(message, status) { super(message); this.status = status; } }
+// tokenBad is true only when the token itself is known to be the problem.
+class CmsError extends Error { constructor(message, status, tokenBad = false) { super(message); this.status = status; this.tokenBad = tokenBad; } }
 
-async function cmsCall(method, url, { json, form } = {}) {
+// CMS360's own words from its answer, kept short.
+function cmsWords(text, data) {
+  const parts = [data, data && data.data].flatMap((d) => d && typeof d === "object" ? [d.message, d.error, d.errors] : []).filter(Boolean);
+  const said = parts.length ? parts.map((p) => typeof p === "string" ? p : JSON.stringify(p)).join(" · ") : text.replace(/<[^>]*>/g, " ");
+  return said.replace(/\s+/g, " ").trim().slice(0, 200) || "(no message)";
+}
+
+// Not every 401 is about the token. This read-only call needs nothing but the token:
+// true = CMS360 rejects the token, false = the token works, null = couldn't tell.
+const TOKEN_CHECK_URL = `${CMS_CONTENT}/group-questions?page=1&limit=1`;
+async function tokenRejected(headers) {
+  try {
+    const r = await fetch(TOKEN_CHECK_URL, { headers: { Authorization: headers.Authorization, Accept: headers.Accept } });
+    return r.ok ? false : r.status === 401 ? true : null;
+  } catch { return null; }
+}
+
+// step names what was being done, for the error message. expect = [what the answer must hold, test for it].
+async function cmsCall(step, method, url, { json, form, expect } = {}) {
   const token = storedToken();
-  if (!token) throw new CmsError("Paste your CMS360 token first.", 401);
+  if (!token) throw new CmsError("Paste your CMS360 token first.", 401, true);
   const exp = tokenExpiry(token);
-  if (exp && exp * 1000 < Date.now()) throw new CmsError("The CMS360 token has expired. Copy a fresh one from Chrome.", 401);
+  if (exp && exp * 1000 < Date.now()) throw new CmsError(`${step} wasn't sent: the CMS360 token has expired. Copy a fresh one from Chrome and paste it again.`, 401, true);
   const headers = { Authorization: "Bearer " + token, Accept: "application/json" };
   let body;
   if (json !== undefined) { headers["Content-Type"] = "application/json"; body = JSON.stringify(json); }
-  if (form) { headers["x-tenms-user-key"] = TENMS_USER_KEY; body = form; }
+  // Uploads log in with the token alone, like CMS360's own website. The browser adds the form's Content-Type and boundary.
+  if (form) body = form;
   let r;
   try { r = await fetch(url, { method, headers, body }); }
-  catch { throw new CmsError("Couldn't reach CMS360. Check the internet connection and try again.", 0); }
+  catch { throw new CmsError(`${step} failed: no answer from CMS360. Check the internet connection and try again.`, 0); }
   const text = await r.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
-  if (r.status === 401) throw new CmsError("CMS360 rejected the token (401). Copy a fresh one from Chrome and paste it again.", 401);
-  if (!r.ok) throw new CmsError(`CMS360 answered ${r.status}: ${text.slice(0, 200)}`, r.status);
-  if (data && data.errors) throw new CmsError(`CMS360 refused it: ${JSON.stringify(data.errors).slice(0, 200)}`, 422);
-  return data && typeof data === "object" && "data" in data ? data.data : data;
+  const said = `CMS360 said: "${cmsWords(text, data)}"`;
+  // A token the upload service can't verify comes back as a 500 naming AdminUserAuthService.
+  if (r.status === 401 || (!r.ok && /AdminUserAuthService/.test(text))) {
+    const bad = url === TOKEN_CHECK_URL ? r.status === 401 || null : await tokenRejected(headers);
+    const advice = bad ? "The token is no longer accepted. Copy a fresh one from Chrome and paste it again."
+      : bad === false ? "Your token still works, so a new one won't fix this."
+      : "Couldn't tell whether the token is the problem.";
+    throw new CmsError(`${step} failed (${r.status}). ${said}. ${advice}`, r.status, bad === true);
+  }
+  if (!r.ok) throw new CmsError(`${step} failed (${r.status}). ${said}`, r.status);
+  if (data && data.errors) throw new CmsError(`${step} failed (${r.status}). ${said}`, 422);
+  const result = data && typeof data === "object" && "data" in data ? data.data : data;
+  if (expect && !expect[1](result)) throw new CmsError(`${step} failed (${r.status}): the answer had no ${expect[0]}. ${said}`, 502);
+  return result;
 }
 
-const tokenWorks = () => cmsCall("GET", `${CMS_CONTENT}/group-questions?page=1&limit=1`);
-const getGroup = (id) => cmsCall("GET", `${CMS_CONTENT}/group-questions/${id}?with_attribute_details=true`);
+const tokenWorks = () => cmsCall("Check token", "GET", TOKEN_CHECK_URL);
+const getGroup = (id) => cmsCall("Check parent", "GET", `${CMS_CONTENT}/group-questions/${id}?with_attribute_details=true`);
 async function getChildren(id) {
-  const d = await cmsCall("GET", `${CMS_CONTENT}/group-questions/${id}/map-group-questions?with_attribute_details=true`);
+  const d = await cmsCall("Check parent", "GET", `${CMS_CONTENT}/group-questions/${id}/map-group-questions?with_attribute_details=true`);
   return d && Array.isArray(d.questions) ? d.questions : Array.isArray(d) ? d : [];
 }
 async function loadParent(id) {
@@ -1036,14 +1064,12 @@ async function loadParent(id) {
 }
 
 // Same multipart upload the CMS360 web app makes; returns the file's CDN link.
-async function uploadFile(blob, filename, bucket = "10ms-content-service", key = "resources") {
+async function uploadFile(step, blob, filename, bucket = "10ms-content-service", key = "resources") {
   const form = new FormData();
   form.append("bucket", bucket); form.append("acl", "public-read"); form.append("key", key);
   form.append("file", blob, filename.replace(/[^A-Za-z0-9._-]+/g, "_") || "question.png");
-  const d = await cmsCall("POST", CMS_UPLOAD, { form });
-  const url = d && (d.cdn_url || d.file_url);
-  if (!url) throw new CmsError(`The upload of ${filename} gave no link back.`, 502);
-  return url;
+  const d = await cmsCall(step, "POST", CMS_UPLOAD, { form, expect: ["file link", (x) => x && (x.cdn_url || x.file_url)] });
+  return d.cdn_url || d.file_url;
 }
 
 // What CMS360's Paragraph box saves when a picture is added with its + button: Editor.js JSON plus its HTML.
@@ -1053,8 +1079,8 @@ async function paragraphWithImage(imageUrl) {
     data: { file: { url: imageUrl }, caption: "", withBorder: false, stretched: false, withBackground: false },
   }] };
   const html = `<figure class="fig-img"><img class="img   " src="${imageUrl}" alt=""><figcaption class="fig-cap"></figcaption></figure>`;
-  const htmlUrl = await uploadFile(new Blob([`<html><body>${html}</body></html>`], { type: "text/html" }), "myfile.html", "tenms-content-service", "html");
-  const jsonUrl = await uploadFile(new Blob([JSON.stringify(editor)], { type: "application/json" }), "editor.json", "tenms-content-service", "json");
+  const htmlUrl = await uploadFile("Upload HTML", new Blob([`<html><body>${html}</body></html>`], { type: "text/html" }), "myfile.html", "tenms-content-service", "html");
+  const jsonUrl = await uploadFile("Upload JSON", new Blob([JSON.stringify(editor)], { type: "application/json" }), "editor.json", "tenms-content-service", "json");
   return { html, attachments: [
     { identifier: "group_question_paragraph", file_type: "html", file_url: htmlUrl, action: "store" },
     { identifier: "group_question_paragraph", file_type: "json", file_url: jsonUrl, action: "store" },
@@ -1063,20 +1089,20 @@ async function paragraphWithImage(imageUrl) {
 
 async function createChild({ parentId, title, marks, status, imageUrl, orderIndex }) {
   const { html, attachments } = await paragraphWithImage(imageUrl);
-  const created = await cmsCall("POST", `${CMS_CONTENT}/group-questions`, { json: {
+  const created = await cmsCall("Create child", "POST", `${CMS_CONTENT}/group-questions`, { json: {
     title, type: "cq", internal_title: title, options_label: "", questions_label: "",
     paragraph: html.replace(/"/g, "'"), status, explanation: "", attachments, content_attributes: [], marks,
-  } });
+  },
   // CMS360's own form treats a "code" or "errors" field inside data as a failed save.
-  if (created && (created.code || created.errors)) throw new CmsError(`CMS360 didn't create the child: ${JSON.stringify(created).slice(0, 200)}`, 422);
-  const childId = created && created.id;
-  if (!childId) throw new CmsError("CMS360 didn't return the new child's id.", 502);
+  expect: ["new child id", (x) => x && x.id && !x.code && !x.errors] });
+  const childId = created.id;
   // Same body as "Add Child Group Question" → "+". Without order_index/min/max/marks the child never shows.
-  const link = await cmsCall("POST", `${CMS_CONTENT}/group-questions/${parentId}/map-group-questions`, { json: {
-    order_index: orderIndex, model_type: "group_question", model_id: childId, min: orderIndex, max: orderIndex, marks,
-  } });
-  if (!link || String(link.model_id) !== String(childId)) {
-    const e = new CmsError(`Child ${childId} was created but CMS360 didn't confirm the link to parent ${parentId}.`, 502);
+  try {
+    await cmsCall("Create child (link to parent)", "POST", `${CMS_CONTENT}/group-questions/${parentId}/map-group-questions`, { json: {
+      order_index: orderIndex, model_type: "group_question", model_id: childId, min: orderIndex, max: orderIndex, marks,
+    }, expect: ["confirmed link", (x) => x && String(x.model_id) === String(childId)] });
+  } catch (e) {
+    e.message = `Child ${childId} was created, but CMS360 didn't confirm it under parent ${parentId}: ${e.message}`;
     e.childId = childId; throw e;
   }
   return childId;
@@ -1085,16 +1111,14 @@ async function createChild({ parentId, title, marks, status, imageUrl, orderInde
 // The m9 question inside a child ("Add Question"). CMS360 links it from group_question_id with order 0;
 // posting the link again updates that same link to order 1, min = max = 1, marks = the child's marks.
 async function createInnerQuestion(childId, title, marks) {
-  const created = await cmsCall("POST", `${CMS_CONTENT}/questions`, { json: {
+  const created = await cmsCall("Create question", "POST", `${CMS_CONTENT}/questions`, { json: {
     title, marks, status: "active", type: "m9", image: "", video: "", audio: "", explanation: "",
     content_attributes: [], options: [], group_question_id: childId,
-  } });
-  const qid = created && created.id;
-  if (!qid) throw new CmsError("CMS360 didn't return the new question's id.", 502);
-  const link = await cmsCall("POST", `${CMS_CONTENT}/group-questions/${childId}/map-group-questions`, { json: {
+  }, expect: ["new question id", (x) => x && x.id] });
+  const qid = created.id;
+  await cmsCall("Create question (link to child)", "POST", `${CMS_CONTENT}/group-questions/${childId}/map-group-questions`, { json: {
     order_index: 1, max: 1, min: 1, marks, model_type: "question", model_id: qid,
-  } });
-  if (!link || String(link.model_id) !== String(qid)) throw new CmsError(`Question ${qid} was created but CMS360 didn't confirm it under child ${childId}.`, 502);
+  }, expect: ["confirmed link", (x) => x && String(x.model_id) === String(qid)] });
   return qid;
 }
 
@@ -1133,7 +1157,7 @@ function cmsChip(q) {
   if (c.state === "queued") return { text: "Waiting to upload" };
   if (c.state === "uploading") return { text: "Uploading to CMS360…", kind: "busy" };
   if (c.state === "uploaded") return { text: `In CMS360 · child ${c.childId}${c.questionId ? ` · question ${c.questionId}` : ""}`, kind: "ok" };
-  if (c.state === "failed") return { text: `Upload failed: ${(c.error || "").slice(0, 120)}`, kind: "bad", title: c.error };
+  if (c.state === "failed") return { text: c.error || "Upload failed", kind: "bad", title: c.error };
   return null;
 }
 // A question counts as already uploaded when the parent has a child with the title it would get.
@@ -1188,7 +1212,7 @@ function renderCms() {
   const msg = $("cmsMsg"); msg.textContent = cms.msg; msg.className = "cms-msg" + (cms.msgBad ? " bad" : "");
 }
 
-function noteTokenError(e) { if (e && e.status === 401) { cms.tokenError = e.message; cms.tokenOkAt = 0; } }
+function noteTokenError(e) { if (e && e.tokenBad) { cms.tokenError = "Token not accepted. Paste a fresh one."; cms.tokenOkAt = 0; } }
 
 async function checkParent() {
   const id = parseParentId($("parentInput").value);
@@ -1218,7 +1242,7 @@ async function saveToken() {
     cms.tokenOkAt = Date.now();
     toast("Token saved. CMS360 accepted it.");
     if (parseParentId($("parentInput").value)) checkParent();
-  } catch (e) { cms.tokenError = e.message; toast("CMS360 didn't accept this token."); }
+  } catch (e) { cms.tokenError = e.message; toast(e.tokenBad ? "CMS360 didn't accept this token." : "Couldn't check this token."); }
   finally { btn.disabled = false; btn.textContent = "Save token"; render(); }
 }
 
@@ -1237,12 +1261,12 @@ async function runUpload() {
     let childId = null;
     try {
       const marks = marksFor(q);
-      const imageUrl = await uploadFile(q.blob, questionName(q));
+      const imageUrl = await uploadFile("Upload image", q.blob, questionName(q));
       childId = await createChild({ parentId: cms.parent.id, title: childTitle(q), marks, status, imageUrl, orderIndex: orderIndexFor(q) });
       let questionId = null;
       if (innerOn) {
         try { questionId = await createInnerQuestion(childId, innerTitle, marks); }
-        catch (e) { e.message = `Child ${childId} was created, but its question wasn't: ${e.message}`; throw e; }
+        catch (e) { e.message = `Child ${childId} was created, but the question inside it failed: ${e.message}`; throw e; }
       }
       q.cms = { state: "uploaded", childId, questionId }; ok++;
     } catch (e) {
@@ -1250,7 +1274,7 @@ async function runUpload() {
       q.cms = { state: "failed", error: e.message, childId: e.childId || childId }; failed++;
       noteTokenError(e);
       // A token or connection problem will fail every remaining upload the same way, so stop.
-      if (e.status === 401 || e.status === 0) { stopped = e.message; break; }
+      if (e.tokenBad || e.status === 401 || e.status === 0) { stopped = e.message; break; }
     }
     render();
   }
